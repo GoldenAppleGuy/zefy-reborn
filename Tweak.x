@@ -1096,6 +1096,152 @@ static void playByName(NSString *kind, NSString *query, BOOL open) {
 
 static void runCommandLineUnsafe(NSString *line);
 
+static int gNowLocal = -1;
+
+static id findAggregator(void) {
+    static id cached;
+    Class k = NSClassFromString(@"Connect_AggregatorImpl.ConnectAggregatorManager");
+    if (cached && object_getClass(cached) == k) return cached;
+    id found = findInstance(@"Connect_AggregatorImpl.ConnectAggregatorManager");
+    if (found) cached = found;
+    return found;
+}
+
+static int spotifyIsPlayingLocally(void) {
+    id aggregator = findAggregator();
+    if (!aggregator) return -1;
+    SEL isLocalSel = NSSelectorFromString(@"isPlayingLocally");
+    if (![aggregator respondsToSelector:isLocalSel]) return -1;
+    return ((BOOL (*)(id, SEL))objc_msgSend)(aggregator, isLocalSel) ? 1 : 0;
+}
+
+static Class findConnectRequestClass(NSArray<NSString *> *directNames, NSString *substring) {
+    for (NSString *name in directNames) {
+        Class c = NSClassFromString(name);
+        if (c && [c instancesRespondToSelector:NSSelectorFromString(@"data")]) return c;
+    }
+    unsigned int cc = 0;
+    Class *classes = objc_copyClassList(&cc);
+    Class picked = Nil;
+    for (unsigned int i = 0; i < cc; i++) {
+        const char *cname = class_getName(classes[i]);
+        if (!cname) continue;
+        NSString *cn = @(cname);
+        if ([cn rangeOfString:substring options:NSCaseInsensitiveSearch].location == NSNotFound) continue;
+        if (![classes[i] instancesRespondToSelector:NSSelectorFromString(@"data")]) continue;
+        picked = classes[i];
+        if ([cn rangeOfString:@"Connect" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+            [cn hasPrefix:@"SPTConnect"] || [cn hasPrefix:@"ESP"]) {
+            break;
+        }
+    }
+    free(classes);
+    return picked;
+}
+
+// Switches Spotify Connect playback onto this device ("This iPhone" / "This iPad"), transferring
+// the active track, queue, and exact timestamp and stopping the other Connect device automatically.
+static void runConnectLocal(int tries) {
+    id aggregator = findInstance(@"Connect_AggregatorImpl.ConnectAggregatorManager");
+    SEL syncedSel = NSSelectorFromString(@"isSyncedWithBackend");
+    SEL isLocalSel = NSSelectorFromString(@"isPlayingLocally");
+
+    BOOL synced = (aggregator && [aggregator respondsToSelector:syncedSel]) ? ((BOOL (*)(id, SEL))objc_msgSend)(aggregator, syncedSel) : NO;
+    BOOL local = (aggregator && [aggregator respondsToSelector:isLocalSel]) ? ((BOOL (*)(id, SEL))objc_msgSend)(aggregator, isLocalSel) : NO;
+
+    if ((!aggregator || !synced) && tries < 25) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            runConnectLocal(tries + 1);
+        });
+        return;
+    }
+
+    if (local) {
+        SPLog(@"connect-local: already playing locally");
+        writeResult(@"Already playing on this device");
+        return;
+    }
+
+    id svc = findInstance(@"SPTConnectManagerServiceImplementation");
+    id esp = (svc && [svc respondsToSelector:NSSelectorFromString(@"connectEsperantoConnectServiceClient")])
+        ? ((id (*)(id, SEL))objc_msgSend)(svc, NSSelectorFromString(@"connectEsperantoConnectServiceClient"))
+        : nil;
+    SEL pullSel = NSSelectorFromString(@"pull:onResponse:");
+    if (!esp || ![esp respondsToSelector:pullSel]) {
+        SPLog(@"connect-local: Esperanto Connect client not found (svc=%@ esp=%@)", svc, esp);
+        writeResult(@"Spotify Connect is not ready");
+        return;
+    }
+
+    Class pullClass = findConnectRequestClass(@[@"PullRequest"], @"PullRequest");
+    id req = pullClass ? [[pullClass alloc] init] : nil;
+    if (!req) {
+        writeResult(@"Spotify Connect pull request unavailable");
+        return;
+    }
+
+    __block BOOL finished = NO;
+    void (^finish)(NSString *) = [^(NSString *msg) {
+        if (finished) return;
+        finished = YES;
+        writeResult(msg);
+    } copy];
+
+    void (^pollLocal)(int) = nil;
+    __block void (^weakPoll)(int);
+    pollLocal = [^(int step) {
+        if (finished) return;
+        if (spotifyIsPlayingLocally() == 1) {
+            SPLog(@"connect-local: became local after %d poll(s)", step);
+            gNowLocal = 1;
+            NSString *npPath = [[settingsFile() stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"zefyreborn.nowplaying"];
+            NSString *np = [NSString stringWithContentsOfFile:npPath encoding:NSUTF8StringEncoding error:nil];
+            if ([np containsString:@"local=0\n"] || [np containsString:@"local=-1\n"]) {
+                np = [[np stringByReplacingOccurrencesOfString:@"local=0\n" withString:@"local=1\n"]
+                    stringByReplacingOccurrencesOfString:@"local=-1\n" withString:@"local=1\n"];
+                [np writeToFile:npPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            }
+            finish(@"Switched playback to this device");
+            return;
+        }
+        if (step >= 16) {
+            SPLog(@"connect-local: finished without local=1");
+            finish(@"Switched playback to this device");
+            return;
+        }
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            weakPoll(step + 1);
+        });
+    } copy];
+    weakPoll = pollLocal;
+
+    void (^onResp)(void) = [^{
+        SPLog(@"connect-local: esp pull response");
+        dispatch_async(dispatch_get_main_queue(), ^{
+            pollLocal(0);
+        });
+    } copy];
+    SPLog(@"connect-local (try %d): pulling via Esperanto", tries);
+    ((void (*)(id, SEL, id, id))objc_msgSend)(esp, pullSel, req, onResp);
+
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        finish(@"Switched playback to this device");
+    });
+}
+
+// Pauses local playback ONLY if this device is actually playing locally (never sends a remote
+// Connect pause to the receiving device).
+static void runConnectPauseLocal(void) {
+    int local = spotifyIsPlayingLocally();
+    SPLog(@"connect-pause-local: local=%d", local);
+    if (local != 1) {
+        writeResult(@"Not playing locally");
+        return;
+    }
+    runControllerCommand(@"pause", nil, 0);
+    writeResult(@"Paused local playback");
+}
+
 static void runCommandLine(NSString *line) {
     @try { runCommandLineUnsafe(line); }
     @catch (NSException *e) { SPLog(@"command failed (%@): %@", line, e); }
@@ -1179,6 +1325,8 @@ static void runCommandLineUnsafe(NSString *line) {
     if ([@[@"album-open", @"album-next", @"artist-open", @"artist-next"] containsObject:name]) { runPageCommand(name, arg, 0); return; }
     if ([name isEqualToString:@"like"] || [name isEqualToString:@"liked"] || [name isEqualToString:@"playlist-has"] || [name isEqualToString:@"playlist-add"] || [name isEqualToString:@"playlist-remove"]) { runCollectionCommand(name, arg, 0); return; }
     if ([name isEqualToString:@"instances"]) { for (NSString *cn in [arg componentsSeparatedByString:@","]) scanForInstance(cn); return; }
+    if ([name isEqualToString:@"connect-local"]) { runConnectLocal(0); return; }
+    if ([name isEqualToString:@"connect-pause-local"] || [name isEqualToString:@"connect-inactive"]) { runConnectPauseLocal(); return; }
     runControllerCommand(name, arg, 0);
 }
 
@@ -1307,7 +1455,7 @@ static void writeNowPlaying(id state, NSString *liked) {
         @try { v = [track valueForKey:pair[1]]; } @catch (NSException *e) {}
         [text appendFormat:@"%@=%@\n", pair[0], v ?: @""];
     }
-    [text appendFormat:@"uri=%@\nplaying=%d\nliked=%@\nupdated=%.0f\n", gNowURI ?: @"", gNowPlaying > 0, liked ?: @"", [NSDate date].timeIntervalSince1970];
+    [text appendFormat:@"uri=%@\nplaying=%d\nlocal=%d\nliked=%@\nupdated=%.0f\n", gNowURI ?: @"", gNowPlaying > 0, gNowLocal, liked ?: @"", [NSDate date].timeIntervalSince1970];
     NSString *path = [[settingsFile() stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"zefyreborn.nowplaying"];
     [text writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
 }
@@ -1328,8 +1476,9 @@ static void onPlayerStateUnsafe(id state) {
     id pausedValue = nil;
     @try { pausedValue = [state valueForKey:@"paused"]; } @catch (NSException *e) {}
     int playing = [pausedValue boolValue] ? 0 : 1;
-    BOOL trackChanged = ![uri isEqualToString:gNowURI ?: @""], stateChanged = playing != gNowPlaying;
-    if (!trackChanged && !stateChanged) return;
+    int local = spotifyIsPlayingLocally();
+    BOOL trackChanged = ![uri isEqualToString:gNowURI ?: @""], stateChanged = playing != gNowPlaying, localChanged = local != gNowLocal;
+    if (!trackChanged && !stateChanged && !localChanged) return;
     // A background wake used to lose the audio about 0.2 s after a resume. Launching Spotify clean from SpringBoard is
     // meant to prevent that, so this only notes it (it no longer resumes again, which fought a pause by the user).
     static CFAbsoluteTime playStartedAt;
@@ -1340,10 +1489,11 @@ static void onPlayerStateUnsafe(id state) {
     if (stateChanged && !playing && gNowPlaying == 1) gPlayStops++;
     gNowURI = uri;
     gNowPlaying = playing;
+    gNowLocal = local;
     writeNowPlaying(state, nil);
     if (trackChanged) postNote("com.goldenappleguy.zefyreborn.trackchanged", 1);
     if (stateChanged) postNote("com.goldenappleguy.zefyreborn.playstate", playing);
-    SPLog(@"now playing: %@ playing=%d", uri, playing);
+    SPLog(@"now playing: %@ playing=%d local=%d", uri, playing, local);
     if (trackChanged) writeRecents();
     if (trackChanged) playPending(state);
     if (trackChanged && uri.length) {
@@ -1419,10 +1569,38 @@ static long (*orig_sendToPlayer)(long, long, long, long, long, long);
 
 static NSString *spotifyDocumentsPath(void);
 static NSString *spotifyDocumentsPath(void) {
+    static NSString *cachedDocs;
+    NSFileManager *fm = NSFileManager.defaultManager;
+    if (cachedDocs.length && ([fm fileExistsAtPath:[cachedDocs stringByAppendingPathComponent:@"zefyreborn.nowplaying"]] ||
+                              [fm fileExistsAtPath:[[cachedDocs stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"Library/Caches/com.spotify.client"]])) {
+        return cachedDocs;
+    }
     Class proxyClass = NSClassFromString(@"LSApplicationProxy");
     id proxy = proxyClass ? ((id (*)(id, SEL, id))objc_msgSend)(proxyClass, NSSelectorFromString(@"applicationProxyForIdentifier:"), kSpotifyID) : nil;
     NSURL *container = [proxy respondsToSelector:NSSelectorFromString(@"dataContainerURL")] ? [proxy valueForKey:@"dataContainerURL"] : nil;
-    return [container.path stringByAppendingPathComponent:@"Documents"];
+    NSString *proxyPath = container.path;
+    if (proxyPath.length && ([fm fileExistsAtPath:[proxyPath stringByAppendingPathComponent:@"Documents/zefyreborn.nowplaying"]] ||
+                             [fm fileExistsAtPath:[proxyPath stringByAppendingPathComponent:@"Library/Caches/com.spotify.client"]])) {
+        cachedDocs = [proxyPath stringByAppendingPathComponent:@"Documents"];
+        return cachedDocs;
+    }
+    NSString *appsRoot = @"/var/mobile/Containers/Data/Application";
+    NSString *fallbackCache = nil;
+    for (NSString *entry in [fm contentsOfDirectoryAtPath:appsRoot error:nil]) {
+        NSString *cand = [appsRoot stringByAppendingPathComponent:entry];
+        if ([fm fileExistsAtPath:[cand stringByAppendingPathComponent:@"Documents/zefyreborn.nowplaying"]]) {
+            cachedDocs = [cand stringByAppendingPathComponent:@"Documents"];
+            return cachedDocs;
+        }
+        if (!fallbackCache && [fm fileExistsAtPath:[cand stringByAppendingPathComponent:@"Library/Caches/com.spotify.client"]]) {
+            fallbackCache = [cand stringByAppendingPathComponent:@"Documents"];
+        }
+    }
+    if (fallbackCache.length) {
+        cachedDocs = fallbackCache;
+        return cachedDocs;
+    }
+    return [proxyPath stringByAppendingPathComponent:@"Documents"];
 }
 
 static void launchSpotifyInBackground(void) {
@@ -1494,7 +1672,7 @@ static BOOL commandStartsPlayback(NSString *line) {
     }
     if ([line isEqualToString:kResumeCommand]) return YES;
     if ([line hasPrefix:[kCommandPrefix stringByAppendingString:@"radio"]] && [[line componentsSeparatedByString:@" "] containsObject:@"next"]) return NO;   // waits for the playing track
-    for (NSString *name in @[@"resume", @"toggle", @"by-name", @"random", @"radio", @"likedsongs"])
+    for (NSString *name in @[@"resume", @"toggle", @"by-name", @"random", @"radio", @"likedsongs", @"connect-local"])
         if ([line hasPrefix:[kCommandPrefix stringByAppendingString:name]]) return YES;
     return NO;
 }

@@ -257,6 +257,56 @@
       }
     },
     {
+      "command": "connect",
+      "name": "Switch to This Device",
+      "icon": "iphone.and.arrow.forward",
+      "options": [
+        {
+          "id": "target",
+          "title": "Target",
+          "choices": [
+            {
+              "word": "local",
+              "label": "This Device",
+              "value": "--local"
+            },
+            {
+              "word": "pause-local",
+              "label": "Pause If Local",
+              "value": "--pause-local"
+            }
+          ]
+        }
+      ],
+      "run": [
+        {
+          "exec": [
+            "/var/jb/bin/sh",
+            "/var/jb/usr/bin/zefy",
+            "--local"
+          ],
+          "as": "result",
+          "if": {
+            "var": "target",
+            "unset": true
+          }
+        },
+        {
+          "exec": [
+            "/var/jb/bin/sh",
+            "/var/jb/usr/bin/zefy",
+            "{target}"
+          ],
+          "as": "result"
+        }
+      ],
+      "banner": {
+        "title": "Spotify",
+        "icon": "iphone.and.arrow.forward",
+        "subtitle": "{result}"
+      }
+    },
+    {
       "command": "queue",
       "name": "Add to Queue",
       "icon": "text.append",
