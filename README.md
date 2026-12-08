@@ -156,3 +156,10 @@ On iOS 14 there is no `MRMediaRemoteSendCommandToPlayerWithResult`, so Quick Pla
 ```
 
 Builds all three packages into `packages/`. Or one at a time: `make package` (rootless), `make package THEOS=<roothide Theos> THEOS_PACKAGE_SCHEME=roothide` (roothide) or `make package THEOS_PACKAGE_SCHEME=` (rootful). Compiler overrides (`TARGET_CC` and so on) are passed through.
+
+## Credits
+
+- [Zefy](https://www.idownloadblog.com/2020/09/21/zefy/) by udevs, the original tweak that makes Spotify behave like the default music player. Zefy Reborn is inspired by it.
+- saihgupr contributed the frontmost check and link handling, and Play Album Next, Play Artist Next and queued radio ([#3](https://github.com/GoldenAppleGuy/zefy-reborn/pull/3)), and reported the Quick Play issue with Apple's Music app.
+- [RemoteCompanion](https://github.com/saihgupr/remotecompanion) by saihgupr, which runs the add-on.
+- [Theos](https://theos.dev) and [roothide's Theos](https://github.com/roothide/theos).
