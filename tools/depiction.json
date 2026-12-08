@@ -46,6 +46,15 @@
       "views": [
         {
           "class": "DepictionSubheaderView",
+          "title": "1.0.4",
+          "useBoldText": true
+        },
+        {
+          "class": "DepictionMarkdownView",
+          "markdown": "- Quick Play leaves play presses alone when Apple's Music app is open, so Music's own play button works after switching apps.\n- Works alongside Mixer: presses Mixer sends to an app, or presses addressed to an app other than Music, are no longer taken by Quick Play."
+        },
+        {
+          "class": "DepictionSubheaderView",
           "title": "1.0.3",
           "useBoldText": true
         },

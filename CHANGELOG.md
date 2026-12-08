@@ -2,6 +2,10 @@
 
 Private build. Versions are listed newest first.
 
+## 1.0.4
+- Quick Play leaves play presses alone when Apple's Music app is open, so Music's own play button works after switching apps.
+- Works alongside Mixer: presses Mixer sends to an app, or presses addressed to an app other than Music, are no longer taken by Quick Play.
+
 ## 1.0.3
 - Play Album Next, Play Artist Next and queued radio: `zefy --album-next`, `--artist-next` and `--radio --next` start the playing track's album, artist or a station after the current track. Running one again cancels it. (Thanks to saihgupr.)
 - `zefy --album-open` and `--artist-open` open the playing track's album or artist page, and `--open` shows the page for the play-by-name commands.

@@ -1,3 +1,4 @@
+#include <sys/sysctl.h>
 // ZefyReborn: spotify: and open.spotify.com links that carry a play flag start playback in the Spotify app.
 //
 //   https://open.spotify.com/playlist/<id>?play=true      spotify:playlist:<id>:play
@@ -1550,6 +1551,30 @@ static void sendSpotifyCommandNow(NSString *line, BOOL launch) {
 static void showStartingFeedback(void);
 static void quickPlay(void) { sendSpotifyCommand(kResumeCommand); }
 
+int proc_pidpath(int pid, void *buffer, uint32_t buffersize);
+
+// Whether Apple's Music app has a process (running or suspended with its queue).
+static BOOL musicProcessRunning(void) {
+    int mib[3] = {CTL_KERN, KERN_PROC, KERN_PROC_ALL};
+    size_t size = 0;
+    if (sysctl(mib, 3, NULL, &size, NULL, 0) != 0 || !size) return NO;
+    size += size / 4;
+    struct kinfo_proc *procs = malloc(size);
+    if (!procs) return NO;
+    BOOL found = NO;
+    if (sysctl(mib, 3, procs, &size, NULL, 0) == 0) {
+        size_t n = size / sizeof(struct kinfo_proc);
+        for (size_t i = 0; i < n && !found; i++) {
+            if (strcmp(procs[i].kp_proc.p_comm, "Music") != 0) continue;
+            char path[1024] = {0};
+            // the path check guards against another process named Music; no path (not allowed) trusts the name
+            if (proc_pidpath(procs[i].kp_proc.p_pid, path, sizeof path) <= 0 || strstr(path, "/Music.app/Music")) found = YES;
+        }
+    }
+    free(procs);
+    return found;
+}
+
 // Reads the media state on the main thread. The press can arrive on any queue, so wait briefly for the main
 // thread and let the press through untouched if it does not answer.
 static BOOL shouldRedirect(long cmd) {
@@ -1564,7 +1589,16 @@ static BOOL shouldRedirect(long cmd) {
         // Play takes over. A Music session with a song loaded is the user's own choice and keeps its play press (it
         // used to be redirected too, and starting Spotify then stopped the Music playback).
         BOOL hasTrack = appleMusic && [mc respondsToSelector:@selector(hasTrack)] && [mc hasTrack];
-        SPLog(@"play press cmd=%ld playing=%d nowPlaying=%@ hasTrack=%d", cmd, playing, bid, hasTrack);
+        // 1.0.4: right after Music becomes Now Playing (another app switching it), SpringBoard can say "no track"
+        // for a moment although Music has its queue loaded, and the press was taken. A running Music app has its
+        // own queue, so only a Music that isn't running counts as the empty session.
+        // SBApplication's isRunning said NO for a running Music on iOS 15, so the process list is asked instead.
+        BOOL musicRunning = NO;
+        if (appleMusic && !hasTrack) {
+            musicRunning = musicProcessRunning();
+            if (musicRunning) hasTrack = YES;
+        }
+        SPLog(@"play press cmd=%ld playing=%d nowPlaying=%@ hasTrack=%d musicRunning=%d", cmd, playing, bid, hasTrack, musicRunning);
         // Only take over when nothing owns the media session or Music does with nothing loaded. A paused session
         // from another app (a video, a podcast) keeps its own play press.
         redirect = !playing && (!bid.length || (appleMusic && !hasTrack));
@@ -1582,8 +1616,43 @@ static BOOL shouldRedirect(long cmd) {
     return redirect;
 }
 
+// The app a command is addressed to, from its player path (third argument), or nil for the Now Playing app.
+// Mixer and other players address presses to one app; those are never Quick Play's to take.
+static NSString *addressedBundle(long rawPath) {
+    id path = (__bridge id)(void *)rawPath;
+    if (!path) return nil;
+    @try {
+        id client = [path respondsToSelector:@selector(client)] ? [path performSelector:@selector(client)] : nil;
+        id bundle = [client respondsToSelector:@selector(bundleIdentifier)] ? [client performSelector:@selector(bundleIdentifier)] : nil;
+        return [bundle isKindOfClass:NSString.class] && [bundle length] ? bundle : nil;
+    } @catch (NSException *e) {
+        return nil;
+    }
+}
+
+// Mixer marks each press it sends from its player and volume mixer (ms since 1970 on a Darwin state). Those are
+// meant for one app, often while Mixer switches Now Playing between apps (when SpringBoard can briefly report an
+// empty Music session), so Quick Play leaves them alone.
+static BOOL mixerJustPressed(void) {
+    static int token = -1;
+    if (token < 0 && notify_register_check("com.goldenappleguy.mixer.press", &token) != NOTIFY_STATUS_OK) { token = -1; return NO; }
+    uint64_t at = 0;
+    notify_get_state(token, &at);
+    double ago = NSDate.date.timeIntervalSince1970 * 1000 - (double)at;
+    return at && ago >= 0 && ago < 3000;
+}
+
 static long hook_sendToPlayer(long cmd, long a, long b, long c, long d, long e) {
     if (cmd != 0 && cmd != 2) SPLog(@"media command %ld", cmd);
+    if ((cmd == 0 || cmd == 2) && mixerJustPressed()) {
+        SPLog(@"play press from Mixer, passing through");
+        return orig_sendToPlayer(cmd, a, b, c, d, e);
+    }
+    NSString *target = (cmd == 0 || cmd == 2) ? addressedBundle(b) : nil;
+    if (target && ![target isEqualToString:@"com.apple.Music"] && ![target isEqualToString:@"com.apple.mobileipod"]) {
+        SPLog(@"play press for %@, passing through", target);
+        return orig_sendToPlayer(cmd, a, b, c, d, e);
+    }
     if ((cmd == 0 || cmd == 2) && prefBool(@"enabled", YES) && prefBool(@"quickPlay", NO) && shouldRedirect(cmd)) {
         SPLog(@"quick play: redirecting to Spotify");
         dispatch_async(dispatch_get_main_queue(), ^{ quickPlay(); showStartingFeedback(); });
